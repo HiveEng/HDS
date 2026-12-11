@@ -67,7 +67,10 @@ function shownSizes(doc: mupdf.PDFDocument): Map<string, { w: number; h: number 
   const sizes = new Map<string, { w: number; h: number }>();
   const dev = new mupdf.Device({
     fillImage(image: mupdf.Image, ctm: mupdf.Matrix) {
+      // Release the picture now: in a loop that never yields, the garbage collector can't, and every
+      // picture of the file would stay in memory until the whole job ends.
       const k = `${image.getWidth()}x${image.getHeight()}`;
+      image.destroy();
       const w = Math.hypot(ctm[0], ctm[1]) / 72, h = Math.hypot(ctm[2], ctm[3]) / 72;
       const cur = sizes.get(k);
       if (!cur) sizes.set(k, { w, h });
@@ -81,6 +84,7 @@ function shownSizes(doc: mupdf.PDFDocument): Map<string, { w: number; h: number 
         page.run(dev, mupdf.Matrix.identity);
       } finally {
         page.destroy();
+        mupdf.emptyStore(); // pictures this page loaded; only their sizes are needed
       }
     }
     dev.close();
@@ -100,66 +104,102 @@ const filters = (dict: mupdf.PDFObject): string[] => {
 
 function reduceImages(doc: mupdf.PDFDocument, dpi: number, quality: number) {
   const shown = shownSizes(doc);
+  mupdf.emptyStore();
   // Soft masks are reduced together with the picture they belong to, never on their own.
   const masks = new Set<number>();
   const n = doc.countObjects();
-  const isImage = (o: mupdf.PDFObject) => o.isStream() && name(o.get("Subtype")) === "Image";
   for (let i = 1; i < n; i++) {
     const o = doc.newIndirect(i);
-    if (!isImage(o)) continue;
-    const sm = o.get("SMask");
-    if (sm.isIndirect()) masks.add(sm.asIndirect());
+    try {
+      if (!isImage(o)) continue;
+      const sm = o.get("SMask");
+      if (sm.isIndirect()) masks.add(sm.asIndirect());
+    } finally {
+      o.destroy();
+    }
   }
   let images = 0, imagesSeen = 0;
   for (let i = 1; i < n; i++) {
     if (masks.has(i)) continue;
     const ref = doc.newIndirect(i);
-    if (!isImage(ref)) continue;
-    const w = ref.get("Width").asNumber(), h = ref.get("Height").asNumber();
-    const size = shown.get(`${w}x${h}`);
-    if (!size || w < 16 || h < 16) continue; // not drawn on any page, or an icon
-    if (ref.get("ImageMask").asBoolean() || ref.get("BitsPerComponent").asNumber() === 1) continue; // line art, fax scans
-    if (ref.get("Mask").isArray()) continue; // colour-key transparency would not survive JPEG
-    const f = filters(ref);
-    if (f.some((x) => x === "JBIG2Decode" || x === "CCITTFaxDecode")) continue;
-    const smask = ref.get("SMask");
-    if (smask.isStream() && !smask.get("Matte").isNull()) continue;
-    imagesSeen++;
-    // Target pixel size: as large as the biggest place it is shown, at the preset's resolution.
-    const scale = Math.min(1, Math.max((size.w * dpi) / w, (size.h * dpi) / h));
-    const downsample = scale < 0.85;
-    const wasJpeg = f.includes("DCTDecode");
-    if (!downsample && !wasJpeg) continue; // already small enough; leave lossless pictures lossless
-    const nw = Math.max(1, Math.round(w * scale)), nh = Math.max(1, Math.round(h * scale));
-    let image: mupdf.Image | null = null;
     try {
-      image = doc.loadImage(ref);
-      const jpeg = encodeJpeg(image, nw, nh, quality);
-      if (!jpeg) continue;
-      const raw = ref.readRawStream();
-      const oldLen = raw.getLength();
-      raw.destroy();
-      if (jpeg.data.length >= oldLen * (downsample ? 0.95 : 0.8)) continue; // not worth it
-      ref.writeRawStream(jpeg.data);
-      ref.put("Width", nw);
-      ref.put("Height", nh);
-      ref.put("BitsPerComponent", 8);
-      ref.put("ColorSpace", doc.newName(jpeg.gray ? "DeviceGray" : "DeviceRGB"));
-      ref.put("Filter", doc.newName("DCTDecode"));
-      for (const k of ["DecodeParms", "Decode", "Intent", "Alternates"]) ref.delete(k);
-      if (smask.isStream() && downsample) reduceMask(doc, smask, nw, nh);
-      images++;
-    } catch {
-      // An image MuPDF can't decode stays as it is.
+      const r = reduceImage(doc, ref, shown, dpi, quality);
+      if (r !== "skip") imagesSeen++;
+      if (r === "reduced") images++;
     } finally {
-      image?.destroy();
+      ref.destroy();
+      mupdf.emptyStore();
     }
   }
   return { images, imagesSeen };
 }
 
+/**
+ * `doc.loadImage`, without the leak in mupdf.js 1.28: it takes an extra reference on the image MuPDF
+ * already handed over, so every picture loaded stayed in memory for good (about the whole file's size
+ * on each run of Reduce file size). Drop that extra reference here. package.json pins mupdf to the exact
+ * version; test/compress.test.ts checks loading pictures gives the memory back, so an upgrade that fixes
+ * it upstream shows up there.
+ */
+export function loadImage(doc: mupdf.PDFDocument, ref: mupdf.PDFObject): mupdf.Image {
+  const image = doc.loadImage(ref);
+  (mupdf.Image as unknown as { _drop(p: number): void })._drop(image.pointer);
+  return image;
+}
+
+const isImage = (o: mupdf.PDFObject) => o.isStream() && name(o.get("Subtype")) === "Image";
+
+/**
+ * Downsample and/or recompress one image object. Everything it decodes is released before it returns,
+ * so only one picture is ever held in memory at a time, however many the file has.
+ */
+function reduceImage(doc: mupdf.PDFDocument, ref: mupdf.PDFObject, shown: Map<string, { w: number; h: number }>, dpi: number, quality: number): "skip" | "kept" | "reduced" {
+  if (!isImage(ref)) return "skip";
+  const w = ref.get("Width").asNumber(), h = ref.get("Height").asNumber();
+  const size = shown.get(`${w}x${h}`);
+  if (!size || w < 16 || h < 16) return "skip"; // not drawn on any page, or an icon
+  if (ref.get("ImageMask").asBoolean() || ref.get("BitsPerComponent").asNumber() === 1) return "skip"; // line art, fax scans
+  if (ref.get("Mask").isArray()) return "skip"; // colour-key transparency would not survive JPEG
+  const f = filters(ref);
+  if (f.some((x) => x === "JBIG2Decode" || x === "CCITTFaxDecode")) return "skip";
+  const smask = ref.get("SMask");
+  if (smask.isStream() && !smask.get("Matte").isNull()) return "skip";
+  // Target pixel size: as large as the biggest place it is shown, at the preset's resolution.
+  const scale = Math.min(1, Math.max((size.w * dpi) / w, (size.h * dpi) / h));
+  const downsample = scale < 0.85;
+  const wasJpeg = f.includes("DCTDecode");
+  if (!downsample && !wasJpeg) return "kept"; // already small enough; leave lossless pictures lossless
+  const nw = Math.max(1, Math.round(w * scale)), nh = Math.max(1, Math.round(h * scale));
+  let image: mupdf.Image | null = null;
+  let jpeg: { data: mupdf.Buffer; gray: boolean } | null = null;
+  try {
+    image = loadImage(doc, ref);
+    jpeg = encodeJpeg(image, nw, nh, quality);
+    image.destroy();
+    image = null;
+    const raw = ref.readRawStream();
+    const oldLen = raw.getLength();
+    raw.destroy();
+    if (jpeg.data.getLength() >= oldLen * (downsample ? 0.95 : 0.8)) return "kept"; // not worth it
+    ref.writeRawStream(jpeg.data);
+    ref.put("Width", nw);
+    ref.put("Height", nh);
+    ref.put("BitsPerComponent", 8);
+    ref.put("ColorSpace", doc.newName(jpeg.gray ? "DeviceGray" : "DeviceRGB"));
+    ref.put("Filter", doc.newName("DCTDecode"));
+    for (const k of ["DecodeParms", "Decode", "Intent", "Alternates"]) ref.delete(k);
+    if (smask.isStream() && downsample) reduceMask(doc, smask, nw, nh);
+    return "reduced";
+  } catch {
+    return "kept"; // An image MuPDF can't decode stays as it is.
+  } finally {
+    image?.destroy();
+    jpeg?.data.destroy();
+  }
+}
+
 /** Decode `image`, resize to `nw` x `nh` (area average) and encode as baseline JPEG. */
-function encodeJpeg(image: mupdf.Image, nw: number, nh: number, quality: number): { data: Uint8Array; gray: boolean } | null {
+function encodeJpeg(image: mupdf.Image, nw: number, nh: number, quality: number): { data: mupdf.Buffer; gray: boolean } {
   let pix = image.toPixmap();
   try {
     const cs = pix.getColorSpace();
@@ -171,7 +211,7 @@ function encodeJpeg(image: mupdf.Image, nw: number, nh: number, quality: number)
     }
     const out = resize(pix, nw, nh, gray ? mupdf.ColorSpace.DeviceGray : mupdf.ColorSpace.DeviceRGB);
     try {
-      return { data: new Uint8Array(out.asJPEG(quality)), gray };
+      return { data: new mupdf.Buffer(out.asJPEG(quality)), gray };
     } finally {
       out.destroy();
     }
@@ -182,7 +222,7 @@ function encodeJpeg(image: mupdf.Image, nw: number, nh: number, quality: number)
 
 /** Shrink a soft mask to the picture's new size, kept lossless (Flate on save). */
 function reduceMask(doc: mupdf.PDFDocument, mask: mupdf.PDFObject, nw: number, nh: number) {
-  const img = doc.loadImage(mask);
+  const img = loadImage(doc, mask);
   try {
     let pix = img.toPixmap();
     if (!pix.getColorSpace()?.isGray() || pix.getAlpha()) {
@@ -197,7 +237,12 @@ function reduceMask(doc: mupdf.PDFDocument, mask: mupdf.PDFObject, nw: number, n
     const stride = out.getStride();
     for (let y = 0; y < nh; y++) bytes.set(px.subarray(y * stride, y * stride + nw), y * nw);
     out.destroy();
-    mask.writeStream(bytes);
+    const buf = new mupdf.Buffer(bytes);
+    try {
+      mask.writeStream(buf);
+    } finally {
+      buf.destroy();
+    }
     mask.put("Width", nw);
     mask.put("Height", nh);
     mask.put("BitsPerComponent", 8);
@@ -248,9 +293,32 @@ export function areaAverage(px: ArrayLike<number>, w: number, h: number, stride:
   return out;
 }
 
+/**
+ * Open PDF bytes without copying them into MuPDF's memory: MuPDF reads the parts it needs straight from
+ * `data`. MuPDF's memory is limited to 2 GB for everything open in the app, so a large file opened this
+ * way costs only what is decoded from it, not its whole size again.
+ */
+export function openFromBytes(data: Uint8Array, magic = "pdf"): mupdf.Document {
+  const stream = new mupdf.Stream({
+    fileSize: () => data.length,
+    read(memory: Uint8Array, offset: number, length: number, position: number) {
+      if (position >= data.length) return 0;
+      const n = Math.min(length, data.length - position);
+      memory.set(data.subarray(position, position + n), offset);
+      return n;
+    },
+    close() {},
+  });
+  try {
+    return mupdf.Document.openDocument(stream, magic);
+  } finally {
+    stream.destroy(); // the document keeps its own reference
+  }
+}
+
 /** Optimize a whole file: open, reduce, write with full compression. Never returns a bigger file. */
 export function compressPdf(data: Uint8Array, o: CompressOptions, password?: string): { data: Uint8Array; report: CompressReport } {
-  const doc = mupdf.Document.openDocument(data, "pdf").asPDF();
+  const doc = openFromBytes(data).asPDF();
   if (!doc) throw new Error("Not a PDF");
   try {
     if (doc.needsPassword() && !(password && doc.authenticatePassword(password))) throw new Error("Password protected");
@@ -262,6 +330,8 @@ export function compressPdf(data: Uint8Array, o: CompressOptions, password?: str
     return { data: out, report: { before: data.length, after: out.length, ...r } };
   } finally {
     doc.destroy();
+    // Drop pictures MuPDF cached while decoding them; they belong to the throwaway copy.
+    mupdf.emptyStore();
   }
 }
 
