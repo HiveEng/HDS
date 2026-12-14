@@ -57,6 +57,9 @@ export interface RenderResult {
 /** A hit is a list of quads (one per line the match spans), in PDF points. */
 export type SearchHit = { page: number; quads: number[][]; snippet: string };
 
+/** Files at least this big are opened without a copy in MuPDF's memory (see Engine.open). */
+const STREAM_OPEN_BYTES = 32 * 1024 * 1024;
+
 export class Engine {
   private docs = new Map<number, mupdf.Document>();
   /** Bytes as opened, for signature validation (signatures cover the file as it was signed). */
@@ -66,7 +69,9 @@ export class Engine {
 
   open(data: Uint8Array, nameHint = "file.pdf"): DocInfo {
     const magic = nameHint.toLowerCase().split(".").pop() || "pdf";
-    const doc = mupdf.Document.openDocument(data, magic);
+    // A large file is read straight from `data` (kept below anyway) instead of being copied into
+    // MuPDF's memory, which all open files and tools share and which tops out at 2 GB.
+    const doc = data.length >= STREAM_OPEN_BYTES ? compress.openFromBytes(data, magic) : mupdf.Document.openDocument(data, magic);
     try {
       doc.asPDF()?.enableJournal(); // MuPDF's own undo/redo history
     } catch { /* non-PDF documents have no journal */ }
@@ -817,8 +822,9 @@ export class Engine {
   compress(id: number, o: compress.CompressOptions): compress.CompressReport & { data: Uint8Array; signed: boolean } {
     const doc = this.pdf(id);
     const untouched = !doc.canUndo() && !doc.canRedo() && !this.checkpoints.undo.get(id)?.length;
-    const raw = this.save(id, "");
-    const before = untouched ? this.originals.get(id)!.length : this.save(id, "garbage,compress").length;
+    // Unchanged since opened: work from the file's own bytes rather than writing a second copy of it.
+    const raw = untouched ? this.originals.get(id)! : this.save(id, "");
+    const before = untouched ? raw.length : this.save(id, "garbage,compress").length;
     const { data, report } = compress.compressPdf(raw, o, this.passwords.get(id));
     return { ...report, before, after: data.length, data, signed: this.hasSignatures(id) };
   }

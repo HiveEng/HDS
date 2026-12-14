@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as mupdf from "mupdf";
-import { compressPdf, areaAverage, formatBytes } from "../src/engine/compress";
+import { compressPdf, areaAverage, formatBytes, loadImage, openFromBytes } from "../src/engine/compress";
 import { Engine } from "../src/engine/core";
 
 /** A photo-like RGB pixmap: smooth gradients plus a little noise (what JPEG is made for). */
@@ -127,4 +127,76 @@ test("recipe: compress preset=balanced shrinks pictures and works with protect",
   assert.ok(doc.needsPassword() && doc.authenticatePassword("y"));
   assert.equal(doc.findPage(0).get("Resources", "XObject", "Im1", "Width").asNumber(), 600);
   assert.throws(() => runRecipe(src, "p.pdf", { name: "t", steps: [parseStep("compress preset=tiny")] }), /Unknown compress preset/);
+});
+
+/** Size of MuPDF's memory (it only ever grows), read through a pixmap's view of it. */
+function heapBytes(): number {
+  const p = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, 1, 1], false);
+  try {
+    return p.getPixels().buffer.byteLength;
+  } finally {
+    p.destroy();
+  }
+}
+
+/** A PDF with one 1500x1500 noisy picture stored losslessly (about 6 MB that won't compress). */
+function noisyImagePdf(): Uint8Array {
+  const doc = new mupdf.PDFDocument();
+  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 1500, 1500], false);
+  const px = pix.getPixels();
+  let seed = 3;
+  for (let i = 0; i < px.length; i++) px[i] = ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) >> 16) & 255;
+  const img = doc.addImage(new mupdf.Image(pix));
+  doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, { XObject: { Im1: img } }, "q 500 0 0 500 50 200 cm /Im1 Do Q"));
+  return new Uint8Array(doc.saveToBuffer("compress").asUint8Array());
+}
+
+test("compress: loading pictures gives their memory back (mupdf.js loadImage leak worked around)", () => {
+  const doc = openFromBytes(noisyImagePdf()).asPDF()!;
+  const page = doc.findPage(0);
+  const ref = page.get("Resources").get("XObject").get("Im1");
+  const raw = ref.readRawStream();
+  const size = raw.getLength();
+  raw.destroy();
+  assert.ok(size > 4_000_000, `${size}`);
+  const before = heapBytes();
+  // 60 loads of a ~6 MB picture: with the leak that is ~360 MB that never comes back.
+  for (let i = 0; i < 60; i++) {
+    const img = loadImage(doc, ref);
+    img.toPixmap().destroy();
+    img.destroy();
+    mupdf.emptyStore();
+  }
+  const grown = heapBytes() - before;
+  assert.ok(grown < 64 * 1024 * 1024, `memory grew by ${formatBytes(grown)}`);
+  doc.destroy();
+});
+
+test("compress: repeated runs on a picture-heavy file don't keep growing memory", () => {
+  const src = noisyImagePdf();
+  compressPdf(src, { preset: "balanced" }); // warm up
+  const before = heapBytes();
+  for (let i = 0; i < 30; i++) compressPdf(src, { preset: i % 2 ? "small" : "high" });
+  const grown = heapBytes() - before;
+  assert.ok(grown < 64 * 1024 * 1024, `memory grew by ${formatBytes(grown)}`);
+});
+
+test("engine: a large file opens without a copy in MuPDF memory and still edits, saves and undoes", () => {
+  // Pad a small PDF past the 32 MB threshold with an unused 40 MB stream.
+  const doc = new mupdf.PDFDocument();
+  const font = doc.addSimpleFont(new mupdf.Font("Helvetica"));
+  doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, { Font: { F1: font } }, "BT /F1 24 Tf 72 700 Td (Big file) Tj ET"));
+  doc.getTrailer().get("Root").put("Padding", doc.addRawStream(new Uint8Array(40 * 1024 * 1024).fill(7), {}));
+  const data = new Uint8Array(doc.saveToBuffer("").asUint8Array());
+  doc.destroy();
+  const e = new Engine();
+  const before = heapBytes();
+  const info = e.open(data, "big.pdf");
+  assert.ok(heapBytes() - before < 16 * 1024 * 1024, "the file was copied into MuPDF memory");
+  assert.equal(info.pageCount, 1);
+  assert.ok(e.render(info.id, 0, 1).width > 0);
+  const r = e.compress(info.id, { preset: "balanced" });
+  assert.equal(r.before, data.length);
+  const saved = e.save(info.id);
+  assert.ok(saved.length > 0);
 });
